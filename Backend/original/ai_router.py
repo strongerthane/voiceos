@@ -285,14 +285,14 @@ class HybridRouter:
         if plan == "local":
             try:
                 return result(self.local.generate(prompt, system), "local", self.local.model)
-            except Exception as e:
-                print(f"⚠️  Local tier failed ({e}) — falling back to offline parser")
+            except Exception:
+                print("⚠️  Local tier failed — falling back to offline parser")
 
         if self.offline_parser is not None:
             try:
                 return result(self.offline_parser.answer(prompt), "offline", "deterministic-parser")
-            except Exception as e:
-                print(f"⚠️  Offline parser failed ({e})")
+            except Exception:
+                print("⚠️  Offline parser failed")
         return result("", "unavailable", "none")
 
 

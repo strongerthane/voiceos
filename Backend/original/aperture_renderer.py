@@ -33,6 +33,57 @@ class ApertureRenderer:
     def sheet_box(width):
         return (6, 42, width - 6, 258)
 
+    # ------------------------------------------------------------------
+    # Gradient color stops (cool-to-warm spectrum)
+    # ------------------------------------------------------------------
+    GRADIENT_LISTENING = (
+        (0, 0.898, 1.0),    # Electric Cyan
+        (0, 0.380, 1.0),    # Vibrant Blue
+    )
+    GRADIENT_THINKING = (
+        (0, 0.380, 1.0),    # Vibrant Blue
+        (0.541, 0.169, 0.886),  # Neon Violet
+    )
+    GRADIENT_CONFIRM = (
+        (0.541, 0.169, 0.886),  # Neon Violet
+        (1.0, 0.106, 0.420),    # Magenta
+    )
+    GRADIENT_COMPLETE = (
+        (0.404, 0.902, 0.769),  # Green-ish (#66e6c4)
+        (0, 0.898, 1.0),        # Electric Cyan
+    )
+    GRADIENT_ERROR = (
+        (1.0, 0.541, 0.600),    # Soft red (#ff8a99)
+        (1.0, 0.106, 0.420),    # Magenta
+    )
+
+    @staticmethod
+    def _gradient(width, height, stops, vertical=True):
+        """Build a linear-gradient RGBA image from RGB stop tuples (0-1 range)."""
+        x = np.linspace(0, 1, width, dtype=np.float32)[None, :]
+        y = np.linspace(0, 1, height, dtype=np.float32)[:, None]
+        t = y if vertical else x
+        rgb = np.zeros((height, width, 3), dtype=np.float32)
+        for i in range(len(stops) - 1):
+            c0 = np.asarray(stops[i], dtype=np.float32)
+            c1 = np.asarray(stops[i + 1], dtype=np.float32)
+            lo = i / (len(stops) - 1)
+            hi = (i + 1) / (len(stops) - 1)
+            band = np.clip((t - lo) / (hi - lo), 0, 1)[..., None]
+            rgb += (c0[None, None, :] * (1 - band) + c1[None, None, :] * band) * (
+                (t >= lo) & (t <= hi)
+            )[..., None]
+        return Image.fromarray(np.clip(rgb * 255, 0, 255).astype("uint8")).convert("RGBA")
+
+    def _gradient_rounded_rect(self, image, box, radius, stops, vertical=True):
+        """Composite a gradient-filled rounded rectangle onto ``image`` at ``box``."""
+        left, top, right, bottom = box
+        g = self._gradient(right - left, bottom - top, stops, vertical)
+        mask = Image.new("L", (right - left, bottom - top), 0)
+        pen = ImageDraw.Draw(mask)
+        pen.rounded_rectangle((0, 0, right - left - 1, bottom - top - 1), radius=radius, fill=255)
+        image.paste(g, (left, top), mask)
+
     def controls(self, width):
         left, top, right, bottom = self.sheet_box(width)
         return {"cancel": (left + 18, bottom - 58, left + 119, bottom - 16),
@@ -73,15 +124,40 @@ class ApertureRenderer:
         image.alpha_composite(Image.fromarray(pixels), (left, top))
 
     def _text(self, image, xy, text, size=14, color=(236, 239, 248), bold=False,
-              max_width=None, centered=False):
+              max_width=None, centered=False, line_spacing=1.35):
         pen = ImageDraw.Draw(image)
         font = self.font(size, bold)
-        if max_width and pen.textlength(text, font) > max_width * self.SCALE:
-            while text and pen.textlength(text + "…", font) > max_width * self.SCALE:
-                text = text[:-1]
-            text = text.rstrip() + "…"
-        pen.text(tuple(round(v * self.SCALE) for v in xy), text, font=font,
-                 fill=(*color, 255), anchor="mm" if centered else "lm")
+        x, y = xy
+        s = self.SCALE
+        if max_width:
+            # Wrap text to multiple lines within max_width instead of truncating.
+            words = text.split()
+            lines = []
+            current = ""
+            for word in words:
+                test = (current + " " + word).strip()
+                if pen.textlength(test, font) <= max_width * s:
+                    current = test
+                else:
+                    if current:
+                        lines.append(current)
+                    current = word
+            if current:
+                lines.append(current)
+        else:
+            lines = [text]
+
+        line_height = size * s * line_spacing
+        for i, line in enumerate(lines):
+            line_y = y + i * line_height / s
+            anchor = "mm" if centered else "lm"
+            if centered:
+                line_x = x
+            else:
+                line_x = x
+            pen.text((round(line_x * s), round(line_y * s)), line, font=font,
+                     fill=(*color, 255), anchor=anchor)
+        return len(lines) * line_height / s
 
     def _envelope(self, image, x, y):
         s = self.SCALE
@@ -132,21 +208,25 @@ class ApertureRenderer:
                 pen = ImageDraw.Draw(image)
                 scaled = tuple(round(v * s) for v in box)
                 if primary or active:
-                    fill = (255, 255, 255, 255) if primary and active else (
-                        (229, 235, 250, 255) if primary else (40, 46, 61, 245))
-                    pen.rounded_rectangle(scaled, radius=13 * s, fill=fill)
+                    if primary:
+                        # Gradient fill: Neon Violet → Magenta (cool-to-warm).
+                        self._gradient_rounded_rect(image, scaled, 13 * s,
+                                                    self.GRADIENT_CONFIRM, vertical=False)
+                    else:
+                        fill = (229, 235, 250, 255) if active else (40, 46, 61, 245)
+                        pen.rounded_rectangle(scaled, radius=13 * s, fill=fill)
                 if focus == name:
                     pen.rounded_rectangle((scaled[0] - 3, scaled[1] - 3,
                                            scaled[2] + 3, scaled[3] + 3),
                                           radius=14 * s, outline=(169, 180, 255), width=4)
                 if primary:
                     self._text(image, ((box[0] + box[2]) / 2 - 9, (box[1] + box[3]) / 2),
-                               "Approve", size=13, color=(18, 22, 33), bold=True, centered=True)
+                               "Approve", size=13, color=(255, 255, 255), bold=True, centered=True)
                     ax, ay = box[2] - 24, (box[1] + box[3]) / 2
                     pen.line(((ax - 6) * s, ay * s, (ax + 5) * s, ay * s),
-                             fill=(27, 32, 46), width=4)
+                             fill=(255, 255, 255), width=4)
                     pen.line((ax * s, (ay - 5) * s, (ax + 5) * s, ay * s,
-                              ax * s, (ay + 5) * s), fill=(27, 32, 46), width=4)
+                              ax * s, (ay + 5) * s), fill=(255, 255, 255), width=4)
                 else:
                     self._text(image, ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2),
                                "Cancel", size=13, color=(198, 207, 225), centered=True)
@@ -186,7 +266,9 @@ class ApertureRenderer:
         y = np.linspace(-1, 1, height, dtype=np.float32)[:, None]
         emission = np.zeros((height, width, 3), dtype=np.float32)
         gain = .24 if idle else .65 + .45 * min(1., max(0., level) * 4)
-        colors = ((.04, .68, 1.), (.16, .91, 1.), (.48, .30, 1.), (1., .28, .81))
+        # Cool-to-warm spectrum: Electric Cyan → Vibrant Blue → Neon Violet → Magenta.
+        # Signature "active AI listening" glow across four stops.
+        colors = ((0, .898, 1.), (0, .380, 1.), (.541, .169, .886), (1., .106, .420))
         for i, color in enumerate(colors):
             center = .32 + i * .12 + .045 * math.sin(phase * .65 + i * 1.3)
             envelope = np.exp(-((x - center) / (.125 + i * .004)) ** 2)

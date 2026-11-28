@@ -35,6 +35,7 @@ from typing import Any, Dict, Optional
 
 from ai_router import HybridRouter, OllamaClient, OpenAICompatClient, load_ai_config
 from task_actions import GOODBYE_PHRASES, IntentParser, TaskExecutor, claude_cli_available
+from desktop_control import DesktopController, desktop_intent
 
 
 class VoiceAssistant:
@@ -47,12 +48,70 @@ class VoiceAssistant:
         self.router = HybridRouter(offline_parser=self.parser)
         # None -> follow config (default: speak); True/False force it
         self.tts = bool(self.config.get("tts", True)) if tts is None else bool(tts)
+        # Desktop controller for screen-pointer / absolute-coordinate desktop actions.
+        # No overlay in CLI mode — actions are auto-approved after review.
+        self._desktop_controller = DesktopController()
 
     # ------------------------------------------------------------------
-    def handle(self, text: str) -> Dict[str, Any]:
-        """The full pipeline. Returns a result dict with ok/detail/path/…."""
+    def handle(self, text: str, screen_context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """The full pipeline. Returns a result dict with ok/detail/path/….
+
+        ``screen_context`` (optional) describes a region the user circled
+        on screen before speaking. It is passed to the AI as a system note
+        so the model can reference it, without mangling the command text
+        that the deterministic IntentParser needs to parse cleanly.
+        """
         if not text or not text.strip():
             return {"ok": False, "detail": "Empty input.", "path": "none"}
+
+        # Build a natural system note from screen context if available.
+        system_note: Optional[str] = None
+        if screen_context:
+            box = screen_context.get("box")
+            center = screen_context.get("center")
+            if box:
+                x1, y1, x2, y2 = box
+                cx, cy = center if center else (0, 0)
+                parts = [
+                    "IMPORTANT: The following are SCREEN PIXEL COORDINATES "
+                    "(not geographic latitude/longitude). ",
+                    f"The user has circled an area on screen from "
+                    f"screen pixel ({int(x1)},{int(y1)}) to "
+                    f"screen pixel ({int(x2)},{int(y2)}) "
+                    f"centered at screen pixel ({int(cx)},{int(cy)}). ",
+                    f"Their command refers to what is visible in that "
+                    f"circled screen area. Answer based on that screen context.",
+                ]
+                system_note = "".join(parts)
+
+        # Route desktop commands (click at X,Y, click Save, show controls, cancel desktop task, press key, scroll)
+        # before deterministic parsing so they take priority.
+        dintent = desktop_intent(text)
+        if dintent is not None:
+            try:
+                if dintent['kind'] == 'observe':
+                    obs = self._desktop_controller.observe(context={})
+                    return {"ok": True, "path": "desktop-observe",
+                            "detail": f"Observed {len(obs.get('controls', []))} controls in {obs.get('app', '?')}",
+                            "controls": obs.get('controls', [])}
+                if dintent['kind'] == 'cancel':
+                    self._desktop_controller.cancel()
+                    return {"ok": True, "path": "desktop-cancel", "detail": "Desktop task cancelled."}
+                if dintent['kind'] == 'steps':
+                    context = {}
+                    if screen_context:
+                        context['screen_pointer'] = True
+                    review = self._desktop_controller.prepare(dintent['steps'], context=context)
+                    if review.get('ok') and review.get('ui_action') == 'desktop-review':
+                        # CLI mode: auto-approve (no GUI overlay available).
+                        token = review['review']['approval']
+                        result = self._desktop_controller.approve(token)
+                        result['review_preview'] = review['review']
+                        return result
+                    return {"ok": False, "path": "desktop",
+                            "detail": review.get('detail', 'Desktop action failed.')}
+            except Exception as exc:
+                return {"ok": False, "path": "desktop", "detail": f"Desktop action failed: {exc}"}
 
         # 1) deterministic commands win — instant, no model required
         intent = self.parser.parse(text)
@@ -65,8 +124,8 @@ class VoiceAssistant:
             self._speak(self._spoken_response(result))
             return result
 
-        # 2) otherwise — hybrid AI tiers
-        answer = self.router.ask(text)
+        # 2) otherwise — hybrid AI tiers (screen context goes as system note)
+        answer = self.router.ask(text, system=system_note)
         model_text = answer.get("text", "")
 
         # did the model itself name a whitelisted command? then execute it

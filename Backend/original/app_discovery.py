@@ -20,6 +20,38 @@ from typing import Dict, List, Optional, Tuple
 from difflib import SequenceMatcher
 
 
+# Executable extensions considered safe to return from app discovery.
+_SAFE_EXEC_EXTENSIONS = frozenset({
+    ".exe", ".msc", ".bat", ".com", ".cmd", ".ps1", ".vbs",
+    ".jar", ".msi", ".appref-ms",
+})
+
+
+def _is_safe_app_path(app_path: Optional[str]) -> bool:
+    """Validate an app path before returning it from discovery.
+
+    Rejects None/empty paths, directory traversal, non-files, and extensions
+    outside the safe allowlist. Resolves to an absolute path and checks
+    it exists on disk.
+    """
+    if not app_path or not isinstance(app_path, str):
+        return False
+
+    if "\x00" in app_path or ".." in app_path:
+        return False
+
+    abs_path = os.path.abspath(app_path)
+
+    if not os.path.isfile(abs_path):
+        return False
+
+    _, ext = os.path.splitext(abs_path)
+    if ext.lower() not in _SAFE_EXEC_EXTENSIONS:
+        return False
+
+    return True
+
+
 class WindowsAppDiscovery:
     """Discovers installed Windows applications from registry, Program Files, and Desktop."""
 
@@ -231,16 +263,25 @@ def merge_discovered_apps(manual_apps: Dict[str, str]) -> Dict[str, str]:
 
 
 def get_app_path(app_name: str, manual_apps: Dict[str, str]) -> Optional[str]:
-    """Get the executable path for an app by name, checking both manual and discovered."""
+    """Get the executable path for an app by name, checking both manual and discovered.
+
+    Returns the path only if it passes safety validation; otherwise None.
+    """
     # First check manual apps for exact match
     app_name_norm = WindowsAppDiscovery._normalize_app_name(app_name)
-    
+
     if app_name_norm in manual_apps:
-        return manual_apps[app_name_norm]
-    
+        path = manual_apps[app_name_norm]
+        if _is_safe_app_path(path):
+            return path
+        return None
+
     # Then try discovery with fuzzy matching
     discovery = WindowsAppDiscovery()
-    return discovery.find_app(app_name)
+    result = discovery.find_app(app_name)
+    if _is_safe_app_path(result):
+        return result
+    return None
 
 
 # Self-test

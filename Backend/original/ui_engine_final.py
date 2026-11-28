@@ -32,6 +32,12 @@ from typing import Dict, Any, List, Optional, Tuple
 import tkinter as tk
 from tkinter import ttk
 
+# --- Desktop control (screen pointer) ---
+from desktop_control import DesktopController, desktop_intent
+from desktop_ui import review_action
+from screen_pointer_overlay import ScreenPointerOverlay
+from premium_button import PremiumButton
+
 
 class VoiceOSUI:
     """Main UI interface for the VoiceOS application"""
@@ -62,6 +68,9 @@ class VoiceOSUI:
         # Track UI state
         self.element_states = {}
         self.assistant = None          # attached via attach_assistant()/main()
+        # Screen pointer overlay + DesktopController (wired independently)
+        self._desktop_overlay = None
+        self._desktop_controller = None
         self.transitions = {
             'mode_change': 'slide',
             'element_appear': 'fade_in',
@@ -72,6 +81,10 @@ class VoiceOSUI:
         self._setup_window()
         self._create_ui_elements()
         self._configure_appearance()
+
+        # --- Screen pointer overlay + DesktopController (wired independently) ---
+        self._desktop_overlay = ScreenPointerOverlay(self.root)
+        self._desktop_controller = DesktopController(overlay=self._desktop_overlay)
 
     def _setup_window(self):
         """Configure the main window and ttk theme styling"""
@@ -133,11 +146,19 @@ class VoiceOSUI:
         self.command_entry = tk.Entry(self.command_frame)
         self.command_entry.pack(side=tk.LEFT, fill=tk.X, expand=True,
                                 padx=(10, 4), pady=6, ipady=4)
-        self.run_button = tk.Button(self.command_frame, text="Run",
-                                     command=self._on_run_command)
+        self.run_button = PremiumButton(self.command_frame, text="Run",
+                                         command=self._on_run_command,
+                                         width=70, height=34,
+                                         bg=self.accent_color, fg="#FFFFFF",
+                                         hover_bg="#0052CC", active_bg="#004499",
+                                         radius=10, font=("Segoe UI", 10, "bold"))
         self.run_button.pack(side=tk.RIGHT, padx=(4, 10))
-        self.mic_button = tk.Button(self.command_frame, text="🎤",
-                                     command=self._on_mic_command)
+        self.mic_button = PremiumButton(self.command_frame, text="🎤",
+                                         command=self._on_mic_command,
+                                         width=70, height=34,
+                                         bg="#303c56", fg="#FFFFFF",
+                                         hover_bg="#465676", active_bg="#2a3348",
+                                         radius=10, font=("Segoe UI", 10, "bold"))
         self.mic_button.pack(side=tk.RIGHT, padx=4)
         self.command_frame.pack(side=tk.BOTTOM, fill=tk.X)
 
@@ -272,12 +293,37 @@ class VoiceOSUI:
     def handle_command(self, text: str):
         """Dispatch any request to the AI layer in the background.
 
+        Desktop commands (click at X,Y, click Save, show controls, cancel desktop
+        task, press key, scroll) are routed through the DesktopController first.
         Results appear on the status card + transcript, and are spoken aloud
         by the assistant's TTS (per its tts setting).
         """
         if not text or not text.strip():
             return None
         self._log_transcript(f"▶ you: {text.strip()}")
+        screen_context = getattr(self, "_screen_context", None)
+
+        # --- Route desktop commands (click at X,Y, click Save, show controls, ...) ---
+        dintent = desktop_intent(text)
+        if dintent is not None:
+            if dintent['kind'] == 'observe':
+                self._handle_desktop_observe()
+                return None
+            if dintent['kind'] == 'cancel':
+                self._desktop_controller.cancel()
+                self.show_status_card("Desktop task cancelled", "info")
+                return None
+            if dintent['kind'] == 'steps':
+                context = {}
+                if screen_context:
+                    context['screen_pointer'] = True
+                review = self._desktop_controller.prepare(dintent['steps'], context=context)
+                if review.get('ok') and review.get('ui_action') == 'desktop-review':
+                    self._show_desktop_review(review)
+                    return None
+                self.show_status_card(review.get('detail', 'Desktop action failed'), "error")
+                return None
+
         if getattr(self, "assistant", None) is None:
             msg = "AI layer not attached — run via main() or attach_assistant()"
             self.show_status_card(msg, "error")
@@ -309,10 +355,42 @@ class VoiceOSUI:
         self.transcript.see(tk.END)
         self.transcript.config(state=tk.DISABLED)
 
+    def _handle_desktop_observe(self):
+        """Handle 'show controls' — observe the desktop and list clickable controls."""
+        try:
+            obs = self._desktop_controller.observe(context={})
+            from desktop_ui import controls_window
+            controls_window(self, obs)
+            self.show_status_card(f"Observed {len(obs.get('controls', []))} controls in {obs.get('app','?')}", "info")
+        except Exception as exc:
+            self.show_status_card(f"Desktop observe failed: {exc}", "error")
 
-# The former full-window class above remains as a compatibility reference.
-# The active UI is the compact desktop overlay with the same public contract.
-from floating_ui import VoiceOSUI
+    def _show_desktop_review(self, review):
+        """Show the desktop-action review dialog with crosshair overlay."""
+        token = review['review']['approval']
+
+        def approve():
+            try:
+                result = self._desktop_controller.approve(token)
+                if result.get('ok'):
+                    self.show_status_card("Desktop action completed", "success")
+                else:
+                    self.show_status_card(f"Desktop action: {result.get('detail', 'done')}", "info")
+            except Exception as exc:
+                self.show_status_card(f"Desktop action failed: {exc}", "error")
+
+        def cancel():
+            self._desktop_controller.cancel(token=token)
+            self.show_status_card("Desktop action cancelled", "info")
+
+        # Flatten the nested review dict for review_action (which reads top-level keys).
+        flat = dict(review['review'])
+        flat['approval'] = token
+        review_action(ui=self, review=flat, approve=approve, cancel=cancel,
+                      overlay=self._desktop_overlay)
+
+
+# Main application entry point (no longer re-exporting VoiceOSUI from floating_ui.py)
 
 
 def main():

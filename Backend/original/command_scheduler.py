@@ -12,6 +12,7 @@ Example:
 """
 
 import json
+import re
 import time
 import threading
 from pathlib import Path
@@ -19,6 +20,35 @@ from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional, Callable
 from enum import Enum
 import os
+
+
+# Dangerous shell metacharacters and patterns that could enable command injection
+_DANGEROUS_PATTERNS = [
+    r'[;&|`$(){}\[\]]',   # shell metacharacters
+    r'<\s*[>&]',          # redirection
+    r'>\s*[&<]',          # redirection
+    r'\b(rm|del|format|fdisk|shutdown|reboot|powershell|cmd\.exe|bash|sh\b)\b',  # dangerous commands
+]
+
+
+def _validate_command(command: str) -> str:
+    """Validate a command string for dangerous patterns.
+
+    Returns the command if safe, or raises ValueError if dangerous content is detected.
+    """
+    if not command or not command.strip():
+        raise ValueError("Command cannot be empty")
+
+    if len(command) > 1000:
+        raise ValueError("Command exceeds maximum length of 1000 characters")
+
+    for pattern in _DANGEROUS_PATTERNS:
+        if re.search(pattern, command, re.IGNORECASE):
+            raise ValueError(
+                f"Command contains potentially dangerous content matching pattern: {pattern}"
+            )
+
+    return command
 
 
 class ScheduleType(Enum):
@@ -162,6 +192,7 @@ class CommandScheduler:
         Returns:
             Command ID
         """
+        _validate_command(command)
         cmd = ScheduledCommand(command, ScheduleType.ONCE, datetime_str)
         self.scheduled_commands[str(cmd.cmd_id)] = cmd
         self.save_schedules()
@@ -178,6 +209,7 @@ class CommandScheduler:
         Returns:
             Command ID
         """
+        _validate_command(command)
         cmd = ScheduledCommand(command, ScheduleType.DAILY, time_str)
         self.scheduled_commands[str(cmd.cmd_id)] = cmd
         self.save_schedules()
@@ -194,6 +226,7 @@ class CommandScheduler:
         Returns:
             Command ID
         """
+        _validate_command(command)
         cmd = ScheduledCommand(command, ScheduleType.WEEKLY, day_time_str)
         self.scheduled_commands[str(cmd.cmd_id)] = cmd
         self.save_schedules()
@@ -211,6 +244,7 @@ class CommandScheduler:
             Command ID
         """
         run_time = (datetime.now() + timedelta(seconds=delay_seconds)).isoformat()
+        _validate_command(command)
         cmd = ScheduledCommand(command, ScheduleType.ONCE, run_time)
         self.scheduled_commands[str(cmd.cmd_id)] = cmd
         self.save_schedules()

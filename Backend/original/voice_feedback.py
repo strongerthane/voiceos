@@ -58,18 +58,21 @@ class VoiceFeedback:
             return True
         
         try:
-            # Use PowerShell for TTS via Windows SAPI
-            command = f'''
-            Add-Type –AssemblyName System.Speech;
-            $speak = New-Object System.Speech.Synthesis.SpeechSynthesizer;
-            $speak.Rate = {self.voice_rate};
-            $speak.Volume = {self.voice_volume};
-            $speak.Speak('{self._escape_text(text)}');
-            '''
+            # Use PowerShell for TTS via Windows SAPI.
+            # Text is passed via stdin to avoid command injection through string interpolation.
+            ps_script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$speak = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$speak.Rate = {self.voice_rate}; "
+                f"$speak.Volume = {self.voice_volume}; "
+                "$speak.Speak([Console]::In.ReadToEnd())"
+            )
             
             result = subprocess.run(
-                ['powershell', '-Command', command],
+                ['powershell', '-Command', ps_script],
+                input=text,
                 capture_output=True,
+                text=True,
                 timeout=30
             )
             
@@ -99,10 +102,6 @@ class VoiceFeedback:
     def info(self, message: str) -> bool:
         """Provide informational feedback."""
         return self.speak(f"Information. {message}", FeedbackType.INFO)
-    
-    def _escape_text(self, text: str) -> str:
-        """Escape text for PowerShell."""
-        return text.replace("'", "''")
     
     def _log_feedback(self, text: str, feedback_type: FeedbackType, success: bool):
         """Log feedback event."""

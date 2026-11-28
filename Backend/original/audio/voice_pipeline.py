@@ -50,6 +50,7 @@ class VoicePipeline:
         self.on_level = on_level
         self.vad = vad or EnergyVAD()
         self.stt_provider = stt_provider
+        self.noise_floor: float = 50.0
 
     def _record_utterance(self, timeout: float, phrase_time_limit: float):
         """Record from first speech until a short silence, returning PCM bytes."""
@@ -82,11 +83,10 @@ class VoicePipeline:
                 except queue.Empty:
                     pass
 
-            self.vad.calibrate([np.frombuffer(b, dtype="<i2").astype(np.float32)
-                                for b, _ in []], SAMPLE_RATE)
-            # Use the ambient RMS values directly for calibration.
+            # Calibrate VAD from ambient RMS captured during the warm-up.
             if ambient:
                 noise_floor = float(np.median(ambient))
+                self.noise_floor = noise_floor
                 threshold = max(3.0, noise_floor * 1.05)
                 self.vad._calibrated_threshold = threshold
                 print(f"[VoiceOS] calibration: noise_floor={noise_floor:.1f} "
@@ -152,14 +152,17 @@ class VoicePipeline:
             print(f"No speech captured ({exc})")
             return None
 
-        # Energy pre-check: skip STT on near-silence.
+        # Energy pre-check: skip STT on near-silence. Threshold is relative
+        # to the calibrated noise floor so quiet mics and quiet rooms still work.
         if skip_silence:
             try:
                 arr = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
                 energy = rms(arr)
-                if energy < 150.0:
+                silence_threshold = max(50.0, self.noise_floor * 3.0)
+                if energy < silence_threshold:
                     print(f"[VoiceOS] captured audio below speech energy "
-                          f"(rms={energy:.0f}), skipping STT", flush=True)
+                          f"(rms={energy:.0f} < {silence_threshold:.0f}), "
+                          f"skipping STT", flush=True)
                     if self.on_level:
                         self.on_level(0.0)
                     return None

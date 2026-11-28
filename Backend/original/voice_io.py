@@ -397,20 +397,10 @@ def listen(
         print(f"No speech captured ({exc})")
         return None
 
-    # Energy pre-check: skip STT entirely if captured audio is essentially
-    # silence/background noise. This avoids sending non-speech to Google
-    # / Gemini which can produce phantom transcripts (hallucinations).
-    try:
-        import numpy as np
-        pcm = np.frombuffer(audio.frame_data, dtype="<i2").astype(np.float32)
-        rms = float(np.sqrt(np.mean(np.square(pcm)))) if pcm.size else 0.0
-        if rms < 150.0:  # well below typical speech RMS (~2000+)
-            print(f"[VoiceOS] captured audio below speech energy (rms={rms:.0f}), skipping STT", flush=True)
-            if on_level:
-                on_level(0.0)
-            return None
-    except Exception:
-        pass  # if we can't measure, proceed to STT as before
+    # No redundant energy pre-check here: _record_utterance already validates
+    # that speech was detected above the adaptive per-device noise threshold
+    # before returning captured audio. A hardcoded 150.0 check here would
+    # silently drop quiet speech that already passed adaptive calibration.
 
     try:
         text = transcribe_audio(audio)

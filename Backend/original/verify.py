@@ -15,6 +15,7 @@ Public API:
 
 import json
 import os
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -224,9 +225,10 @@ def _execute_command_with_verification(
     """Execute a shell command and verify by its exit code."""
     started = time.time()
     try:
+        # Parse command into a list to avoid shell injection (no shell=True)
+        cmd_list = shlex.split(command)
         result = subprocess.run(
-            command,
-            cmd = shlex.split(command)
+            cmd_list,
             capture_output=True,
             text=True,
             timeout=verification_config.get("timeout", 30),

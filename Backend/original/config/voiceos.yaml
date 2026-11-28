@@ -1,0 +1,58 @@
+# VoiceOS configuration
+# Copy and customize this file. Environment variables override YAML values:
+#   VOICEOS_VOICE_TIMEOUT=5.0   VOICEOS_MODELS_STT_PROVIDER=whisper
+
+environment:
+  name: development
+  debug: false
+
+models:
+  stt:
+    provider: google
+    model: base
+    device: cpu
+  tts:
+    engine: sapi
+    rate: 1
+  llm:
+    provider: api
+    model: gpt-4o-mini
+    api_base: ""
+    api_key: ""
+
+voice:
+  sample_rate: 16000
+  channels: 1
+  vad_threshold: 150.0
+  timeout: 3.0
+  phrase_time_limit: 5.0
+  silence_end_sec: 1.0
+
+agents:
+  default_agent: voice_assistant
+  max_execution_time: 30.0
+  enable_interrupts: true
+
+guardrails:
+  safety_mode: warn
+  require_confirmation: false
+  blocked_domains: []
+
+session:
+  wake_word: null
+  persist_history: true
+  max_history: 1000
+
+skills:
+  enabled: true
+  skills_dir: skills
+
+logging:
+  level: INFO
+  file: voiceos.log
+
+performance:
+  change_detection: true
+  adaptive_interval: true
+  min_interval_ms: 16
+  max_interval_ms: 66

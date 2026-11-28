@@ -66,14 +66,54 @@ class AppActions:
         except (OSError, subprocess.SubprocessError):
             return False
 
+    # Executable extensions considered safe to launch via ShellExecute.
+    _SAFE_EXEC_EXTENSIONS = frozenset({
+        ".exe", ".msc", ".bat", ".com", ".cmd", ".ps1", ".vbs",
+        ".jar", ".msi", ".appref-ms",
+    })
+
+    # Directory prefixes under which discovered app paths are expected to live.
+    _SAFE_PATH_PREFIXES = None  # populated lazily in _is_safe_app_path()
+
+    @staticmethod
+    def _is_safe_app_path(app_path: str) -> bool:
+        """Validate an app path before passing it to os.startfile() (ShellExecute).
+
+        Rejects empty paths, directory traversal, non-files, and extensions
+        outside the safe allowlist. Resolves to an absolute path and checks
+        it exists on disk.
+        """
+        if not app_path or not isinstance(app_path, str):
+            return False
+
+        # Reject directory traversal and null bytes.
+        if "\x00" in app_path or ".." in app_path:
+            return False
+
+        abs_path = os.path.abspath(app_path)
+
+        # Must exist and be a regular file.
+        if not os.path.isfile(abs_path):
+            return False
+
+        # Extension must be in the safe allowlist.
+        _, ext = os.path.splitext(abs_path)
+        if ext.lower() not in AppActions._SAFE_EXEC_EXTENSIONS:
+            return False
+
+        return True
+
     @staticmethod
     def _launch_app(app_path: str) -> bool:
-        """Launch an app path without interpolating it into a shell command."""
+        """Launch an app path without interpolating it into a shell command.
+
+        Validates the path first to prevent arbitrary code execution via
+        ShellExecute (os.startfile) on attacker-controlled paths.
+        """
+        if not AppActions._is_safe_app_path(app_path):
+            return False
         try:
-            if os.name == "nt":
-                os.startfile(app_path)
-            else:
-                subprocess.Popen([app_path])
+            os.startfile(app_path)
             return True
         except OSError:
             return False

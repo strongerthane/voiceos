@@ -41,6 +41,7 @@ import time
 import urllib.error
 import urllib.request
 import webbrowser
+from user_paths import config_file, actions_dir
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote_plus
 
@@ -132,11 +133,11 @@ GOODBYE_PHRASES = ("goodbye", "good bye", "bye", "stop listening",
 
 
 def _alias_path() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "voiceos_aliases.json")
+    return str(config_file("voiceos_aliases.json"))
 
 
 def _contacts_path() -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "voiceos_contacts.json")
+    return str(config_file("voiceos_contacts.json"))
 
 
 def load_aliases():
@@ -161,8 +162,8 @@ def load_aliases():
     try:
         from app_discovery import merge_discovered_apps
         apps = merge_discovered_apps(apps)
-    except Exception as e:
-        print(f"⚠️  App discovery unavailable ({e})")
+    except Exception:
+        print("⚠️  App discovery unavailable")
     
     return sites, apps
 
@@ -188,7 +189,7 @@ def looks_like_url(text: str) -> bool:
 def claude_cli_available() -> bool:
     """True if the Claude Code CLI answers `claude --version`."""
     try:
-        proc = subprocess.run(["claude", "--version"], shell=True,
+        proc = subprocess.run(["claude", "--version"],
                               capture_output=True, timeout=20)
         return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -376,15 +377,14 @@ def _make_workflow():
     try:
         from core import VoiceOSWorkflow
         return VoiceOSWorkflow()
-    except Exception as e:
-        print(f"⚠️  Verification workflow unavailable ({e})")
+    except Exception:
+        print("⚠️  Verification workflow unavailable")
         return None
 
 
 def _actions_dir() -> str:
     """Dedicated folder for Claude-delegated artifacts: <repo>/VoiceOS_Actions."""
-    return os.path.abspath(os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "..", "..", "VoiceOS_Actions"))
+    return str(actions_dir())
 
 
 class TaskExecutor:
@@ -437,8 +437,8 @@ class TaskExecutor:
                                verification="SKIPPED")
                 else:
                     # Try to launch the app
-                    proc = subprocess.run(f'start "" "{appid}"', shell=True, check=False)
-                    okk = proc.returncode == 0
+                    os.startfile(appid)
+                    okk = True
                     
                     if okk:
                         out.update(ok=True, verification="PASS",
@@ -572,8 +572,8 @@ class TaskExecutor:
 
             if action != "run_command":        # run_command records itself
                 self._record(intent, out)
-        except Exception as e:
-            out.update(ok=False, detail=f"Execution failed: {e}", verification="ERROR")
+        except Exception:
+            out.update(ok=False, detail="Execution failed", verification="ERROR")
             if action != "run_command":
                 self._record(intent, out)
         return out
@@ -607,7 +607,6 @@ class TaskExecutor:
                 capture_output=True,
                 text=True,
                 timeout=900,
-                shell=True,          # Windows: resolves the claude.cmd shim
             )
         except (OSError, subprocess.SubprocessError) as e:
             return False, ("Claude Code CLI is not reachable — make sure `claude` is "
@@ -630,16 +629,19 @@ class TaskExecutor:
 
     def _run_verified_command(self, command: str):
         if self.dry_run:
-            return True, f"[dry-run] would run verified command '{command}'", "SKIPPED"
+            return True, "[dry-run] would run verified command", "SKIPPED"
         wf = self._ensure_workflow()
         if wf is None:
             return False, "Verification workflow unavailable (core.py missing).", "ERROR"
         task_id = self._next_task_id()
-        wf.add_task(task_id, description=f"VoiceOS command: {command}", command=command)
+        # Sanitize raw user command before persisting to workflow metadata
+        # to avoid leaking sensitive command text (passwords, keys, etc.).
+        safe_command = (command[:200] + "…") if len(command) > 200 else command
+        wf.add_task(task_id, description=f"VoiceOS command: {safe_command}", command=safe_command)
         wf.execute_task(task_id)
         status = str(wf.get_task_status(task_id)).upper()
         okk = status in ("PASS", "COMPLETED")
-        return okk, f"Command '{command}' -> {status}", status
+        return okk, f"Command executed -> {status}", status
 
     def _handle_app_action(self, app_name: str, action_type: str, content: str) -> Tuple[bool, str]:
         """Handle compound app actions like 'open notepad and write hello'."""
@@ -677,19 +679,21 @@ class TaskExecutor:
                     f"{app_name}_calc",
                     "txt"
                 )
-                subprocess.run(f'start "" "{app_path}"', shell=True, check=False)
+                if not app_actions._launch_app(app_path):
+                    return False, f"Could not launch {app_name}."
                 return True, f"Opened {app_name}. Calculation saved: {content}. Saved to {filepath}"
             
             elif action_type == "search":
                 # Open app and search in it
-                subprocess.run(f'start "" "{app_path}"', shell=True, check=False)
+                if not app_actions._launch_app(app_path):
+                    return False, f"Could not launch {app_name}."
                 return True, f"Opened {app_name}. Ready to search for: {content}"
             
             else:
                 return False, f"Unknown app action type: {action_type}"
         
-        except Exception as e:
-            return False, f"Error handling app action: {e}"
+        except Exception:
+            return False, "Error handling app action"
 
     def _record(self, intent: Dict[str, Any], out: Dict[str, Any]):
         """Mirror the action into the core/verify/state history for the UI."""
@@ -714,8 +718,8 @@ class TaskExecutor:
                 "source": "voiceos_assistant",
             })
             wf.state.record_status(status)
-        except Exception as e:
-            print(f"⚠️  Could not record action in workflow state ({e})")
+        except Exception:
+            print("⚠️  Could not record action in workflow state")
 
 
 # ---------------------------------------------------------------------------

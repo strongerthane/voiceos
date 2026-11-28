@@ -17,6 +17,24 @@ from aperture_renderer import ApertureRenderer
 import ctypes
 from ctypes import wintypes
 
+# --- Desktop control (screen pointer) ---
+from desktop_control import DesktopController, desktop_intent
+from desktop_ui import review_action
+from screen_pointer_overlay import ScreenPointerOverlay
+from premium_button import PremiumButton
+
+# --- Adopted VoiceOS architecture modules ---
+from config.config_manager import load_config
+from core.event_bus import get_event_bus
+from core.orchestrator import get_orchestrator
+from core.guardrails.guardrails import get_guardrail_engine
+from audio.voice_pipeline import VoicePipeline
+from tts.engine_factory import get_default_engine, create_engine
+from interrupt.interrupt_controller import get_interrupt_controller
+from core.session_shell import get_session_shell
+from core.distributed.worker import get_worker
+from sandbox.sandbox import get_sandbox
+
 
 # ------------------------------------------------------------------
 # System-wide global hotkeys via RegisterHotKey.
@@ -150,7 +168,7 @@ class VoiceOSUI:
     IDLE_SIZE = (236, 30)
     ACTIVE_SIZE = (340, 42)
     CONFIRM_SIZE = (380, 262)
-    RESULT_SIZE = (380, 112)
+    RESULT_SIZE = (380, 220)
     TASK_SIZE = (380, 92)
     TEXT_SIZE = (440, 128)
     TOP_MARGIN = 0
@@ -161,8 +179,10 @@ class VoiceOSUI:
     BORDER = "#2a3040"
     TEXT = "#f7f8fc"
     MUTED = "#a8afbd"
-    BLUE = "#756bff"
-    PURPLE = "#bd62ff"
+    ELECTRIC_CYAN = "#00E5FF"
+    VIBRANT_BLUE = "#0061FF"
+    NEON_VIOLET = "#8A2BE2"
+    MAGENTA = "#FF1B6B"
     GREEN = "#66e6c4"
     RED = "#ff8a99"
 
@@ -171,7 +191,7 @@ class VoiceOSUI:
         self.theme = config.get("theme", "dark")
         self.background_color = self.PANEL
         self.text_color = config.get("text_color", self.TEXT)
-        self.accent_color = config.get("accent_color", self.BLUE)
+        self.accent_color = config.get("accent_color", self.ELECTRIC_CYAN)
         self.assistant = None
         self.current_mode = "compact"
         self.is_compact = True
@@ -196,6 +216,7 @@ class VoiceOSUI:
         self._hover_action = None
         self._focus_action = None
         self._native = None
+        self._last_box_key = None
 
         # Global hotkey state (RegisterHotKey; works without focus).
         self._hotkey_stop = threading.Event()
@@ -209,18 +230,53 @@ class VoiceOSUI:
         self._csd_active = False   # Ctrl+Shift+D -> voice-to-action
 
         # Screen-highlight (Esc toggle) mode: fullscreen transparent overlay
-        # with a small laser-pointer dot that follows the mouse.
+        # with a small laser-pointer dot that follows the mouse. When the user
+        # circles an area, the bounding box is captured as screen context so a
+        # subsequent voice command can reference "what I just circled".
         self._highlight_active = False
         self._highlight_overlay = None
         self._highlight_canvas = None
         self._highlight_job = None
         self._overlay_bg = None
         self._trail_points = []
+
+        self._screen_context = None   # {"box": (x1,y1,x2,y2), "center": (cx,cy), "image_b64": str}
         self.HIGHLIGHT_COLOR = "#00CED1"   # turquoise / transparent blue
+        # Per-frame canvas item IDs — updated in-place via coords, not delete+recreate.
+        self._dot_item = None
+        self._tail_item = None
+        # Change detection + adaptive interval (proxeen-style speed).
+        self._last_mouse_pos = None
+        self._redraw_interval = 33   # ms, starts at ~30fps
+        self._min_interval = 16      # ~60fps when moving fast
+        self._max_interval = 66      # ~15fps when still
+
+        # --- Adopted architecture modules ---
+        self.cfg = load_config()                       # YAML config + env overrides
+        self.bus = get_event_bus()                     # async event bus
+        self.orch = get_orchestrator()                 # request lifecycle + metrics
+        self.guardrails = get_guardrail_engine(        # safety policies
+            safety_mode=self.cfg.get("guardrails", "safety_mode", "warn"),
+            blocked_domains=self.cfg.get("guardrails", "blocked_domains", []),
+            require_confirmation=self.cfg.get("guardrails", "require_confirmation", False),
+        )
+        self.voice_pipeline = VoicePipeline(           # capture → VAD → STT
+            on_level=self._set_level_threadsafe,
+        )
+        self.tts_engine = get_default_engine()         # SAPI TTS (zero install)
+        self.interrupt = get_interrupt_controller()    # barge-in / stop
+        self.session = get_session_shell()             # wake word + session
+        self.worker = get_worker()                     # distributed workers
+        self.sandbox = get_sandbox()                   # isolated execution
 
         from native_glass import enable_dpi_awareness
         enable_dpi_awareness()
         self.root = tk.Tk()
+
+        # --- Screen pointer overlay + DesktopController (wired into production) ---
+        self._desktop_overlay = ScreenPointerOverlay(self.root)
+        self._desktop_controller = DesktopController(overlay=self._desktop_overlay)
+
         self.root.title(config.get("window_title", "VoiceOS"))
         self.root.configure(bg=self.KEY_COLOR)
         self.root.overrideredirect(True)
@@ -261,14 +317,18 @@ class VoiceOSUI:
                                       bg=self.PANEL_LIGHT, fg=self.TEXT,
                                       insertbackground=self.TEXT,
                                       font=("Segoe UI", 10))
-        self.run_button = tk.Button(self.root, text="Run", command=self._on_run_command,
-                                    bd=0, bg="#303c56", fg="#ffffff",
-                                    activebackground="#465676", font=("Segoe UI", 9, "bold"),
-                                    cursor="hand2", relief=tk.FLAT)
-        self.mic_button = tk.Button(self.root, text="Mic", command=self._on_mic_command,
-                                    bd=0, bg=self.HEADER, fg=self.TEXT,
-                                    activebackground=self.BORDER, font=("Segoe UI", 9),
-                                    cursor="hand2", relief=tk.FLAT)
+        self.run_button = PremiumButton(self.root, text="Run", command=self._on_run_command,
+                                        width=44, height=28,
+                                        bg="#303c56", fg="#ffffff",
+                                        hover_bg="#465676", active_bg="#2a3348",
+                                        radius=8, font=("Segoe UI", 9, "bold"),
+                                        shadow=False)
+        self.mic_button = PremiumButton(self.root, text="Mic", command=self._on_mic_command,
+                                        width=44, height=28,
+                                        bg=self.HEADER, fg=self.TEXT,
+                                        hover_bg=self.BORDER, active_bg="#2a3040",
+                                        radius=8, font=("Segoe UI", 9),
+                                        shadow=False)
         self._entry_window = self.canvas.create_window(210, 128, window=self.command_entry,
                                                         width=168, height=28,
                                                         state="hidden")
@@ -514,6 +574,10 @@ class VoiceOSUI:
             elif action == "cancel":
                 self._cancel_pending()
             return
+        if self.ui_state in {"complete", "error"}:
+            # Dismiss the result card so it doesn't linger on screen.
+            self._collapse()
+            return
         if self.ui_state == "idle":
             self._on_mic_command()
 
@@ -555,7 +619,9 @@ class VoiceOSUI:
     def show_status_card(self, message: str, card_type: str = "success"):
         state = "complete" if card_type == "success" else "error" if card_type == "error" else "thinking"
         self._set_state(state, message, card_type)
-        self._schedule_collapse(2500 if state in {"complete", "error"} else 3500)
+        # Give the user enough time to read the full response before collapsing.
+        # Clicking anywhere on the card dismisses it immediately.
+        self._schedule_collapse(8000 if state in {"complete", "error"} else 10000)
 
     def animate_ui_element(self, element: str, effect: str = "fade", duration: float = 0.5):
         self._draw()
@@ -595,18 +661,24 @@ class VoiceOSUI:
 
     def _voice_to_text(self):
         """Listen and insert transcribed text into the command entry without executing."""
+        print(f"[VoiceOS] _voice_to_text called ui_state={self.ui_state}", flush=True)
         if self.ui_state in ("listening", "confirm"):
+            print("[VoiceOS] _voice_to_text blocked by ui_state", flush=True)
             return
         self._text_mode = True
         self._set_state("listening", "Speak — text will appear in the bar")
+        print("[VoiceOS] starting _mic_worker(execute=False)", flush=True)
         threading.Thread(target=self._mic_worker, args=(False,), daemon=True).start()
 
     def _voice_to_action(self):
         """Listen and immediately execute the transcribed command."""
+        print(f"[VoiceOS] _voice_to_action called ui_state={self.ui_state}", flush=True)
         if self.ui_state in ("listening", "confirm"):
+            print("[VoiceOS] _voice_to_action blocked by ui_state", flush=True)
             return
         self._text_mode = False
         self._set_state("listening", "Speak naturally — I’m listening")
+        print("[VoiceOS] starting _mic_worker(execute=True)", flush=True)
         threading.Thread(target=self._mic_worker, args=(True,), daemon=True).start()
 
     def _on_mic_command(self):
@@ -618,8 +690,7 @@ class VoiceOSUI:
 
     def _mic_worker(self, execute: bool = True):
         try:
-            from voice_io import listen
-            text = listen(on_level=self._set_level_threadsafe)
+            text = self.voice_pipeline.listen(on_level=self._set_level_threadsafe)
         except Exception as exc:
             print(f"mic error: {exc}")
             text = None
@@ -627,14 +698,32 @@ class VoiceOSUI:
             # Allow the hotkey to fire again after the voice session ends.
             self._cad_active = False
             self._csd_active = False
+
+        # Capture screen context (what the user circled) if highlight mode is
+        # active or was recently used. This gets sent with the voice command.
+        screen_context = None
+        if self._screen_context is not None:
+            screen_context = self._screen_context
+        elif self._highlight_active and self._trail_points:
+            xs = [p[0] for p in self._trail_points]
+            ys = [p[1] for p in self._trail_points]
+            screen_context = {
+                "box": (min(xs), min(ys), max(xs), max(ys)),
+                "center": (
+                    (min(xs) + max(xs)) / 2,
+                    (min(ys) + max(ys)) / 2,
+                ),
+            }
+
         if text:
-            self.root.after(0, lambda: self._handle_voice_result(text, execute))
+            self.root.after(0, lambda: self._handle_voice_result(text, execute, screen_context))
         else:
             self.root.after(0, lambda: self.show_status_card("No speech was captured. Try again when ready.", "error"))
 
-    def _handle_voice_result(self, text: str, execute: bool):
+    def _handle_voice_result(self, text: str, execute: bool, screen_context: Optional[Dict[str, Any]] = None):
         if execute:
-            self.handle_command(text)
+            # Pass screen context separately — don't mangle the command text.
+            self.handle_command(text, screen_context=screen_context)
         else:
             # Voice-to-text: just insert into the entry field, don't execute
             self.command_entry.delete(0, tk.END)
@@ -648,17 +737,21 @@ class VoiceOSUI:
         lowered = text.lower()
         return any(term in lowered for term in ("send email", "draft email", "compose email", "email to"))
 
-    def handle_command(self, text: str):
+    def handle_command(self, text: str, screen_context: Optional[Dict[str, Any]] = None):
         if not text or not text.strip():
             return None
         command = text.strip()
         self._active_request = command
         self._log_transcript(f"You: {command}")
+        if screen_context:
+            box = screen_context.get("box")
+            if box:
+                self._log_transcript(f"[Screen context: circled area {box}]")
         if self._needs_confirmation(command):
             self._pending_command = command
             self._set_state("confirm", "Review the action before continuing")
             return None
-        self._execute_command(command)
+        self._execute_command(command, screen_context=screen_context)
         return None
 
     def _approve_pending(self):
@@ -670,21 +763,94 @@ class VoiceOSUI:
         self._pending_command = None
         self.show_status_card("Action cancelled", "error")
 
-    def _execute_command(self, text: str):
+    def _execute_command(self, text: str, screen_context: Optional[Dict[str, Any]] = None):
+        # --- Route desktop commands (click at X,Y, click Save, show controls, ...) ---
+        dintent = desktop_intent(text)
+        if dintent is not None:
+            if dintent['kind'] == 'observe':
+                self._handle_desktop_observe()
+                return
+            if dintent['kind'] == 'cancel':
+                self._desktop_controller.cancel()
+                self.show_status_card("Desktop task cancelled", "info")
+                return
+            if dintent['kind'] == 'steps':
+                context = {}
+                if screen_context:
+                    context['screen_pointer'] = True
+                review = self._desktop_controller.prepare(dintent['steps'], context=context)
+                if review.get('ok') and review.get('ui_action') == 'desktop-review':
+                    self._show_desktop_review(review)
+                    return
+                self.show_status_card(review.get('detail', 'Desktop action failed'), "error")
+                return
+
         if self.assistant is None:
             self.show_status_card("AI layer not attached — launch with ui_engine_final.py", "error")
             return
         self._set_state("thinking", "Understanding your request")
-        threading.Thread(target=self._command_worker, args=(text,), daemon=True).start()
+        threading.Thread(target=self._command_worker, args=(text, screen_context), daemon=True).start()
 
-    def _command_worker(self, text: str):
+    def _handle_desktop_observe(self):
+        """Handle 'show controls' — observe the desktop and list clickable controls."""
+        try:
+            obs = self._desktop_controller.observe(context={})
+            from desktop_ui import controls_window
+            controls_window(self, obs)
+            self.show_status_card(f"Observed {len(obs.get('controls', []))} controls in {obs.get('app','?')}", "info")
+        except Exception as exc:
+            self.show_status_card(f"Desktop observe failed: {exc}", "error")
+
+    def _show_desktop_review(self, review):
+        """Show the desktop-action review dialog with crosshair overlay."""
+        token = review['review']['approval']
+
+        def approve():
+            try:
+                result = self._desktop_controller.approve(token)
+                if result.get('ok'):
+                    self.show_status_card("Desktop action completed", "success")
+                else:
+                    self.show_status_card(f"Desktop action: {result.get('detail', 'done')}", "info")
+            except Exception as exc:
+                self.show_status_card(f"Desktop action failed: {exc}", "error")
+
+        def cancel():
+            self._desktop_controller.cancel(token=token)
+            self.show_status_card("Desktop action cancelled", "info")
+
+        # Flatten the nested review dict for review_action (which reads top-level keys).
+        flat = dict(review['review'])
+        flat['approval'] = token
+        review_action(ui=self, review=flat, approve=approve, cancel=cancel,
+                      overlay=self._desktop_overlay)
+
+    def _command_worker(self, text: str, screen_context: Optional[Dict[str, Any]] = None):
+        request_id = f"req-{int(time.time()*1000)}"
+        self.orch.start_request(request_id, text)
         try:
             self.root.after(0, lambda: self._set_state("executing", "Executing your request"))
-            result = self.assistant.handle(text)
+
+            # Guardrails check before executing potentially sensitive actions.
+            intent = self.assistant.parser.parse(text) if self.assistant else None
+            if intent:
+                gr = self.guardrails.evaluate(intent)
+                if gr.action is not None and gr.action.value == "hard-stop":
+                    self.root.after(0, lambda: self.show_status_card(
+                        f"Blocked: {gr.reason}", "error"))
+                    self.orch.finish_request(request_id, False, gr.reason)
+                    return
+                if gr.action is not None and gr.action.value == "warn":
+                    print(f"[VoiceOS] guardrail warn: {gr.reason}", flush=True)
+
+            result = self.assistant.handle(text, screen_context=screen_context)
             ok = bool(result.get("ok"))
-            detail = " ".join(str(result.get("detail", "")).split())[:160]
+            detail = " ".join(str(result.get("detail", "")).split())
+            self.orch.record_action(request_id, result if ok else {"ok": False, "detail": detail})
+            self.orch.finish_request(request_id, ok)
         except Exception as exc:
             ok, detail = False, f"Error: {exc}"
+            self.orch.finish_request(request_id, False, str(exc))
         self.root.after(0, lambda: self._show_command_result(ok, detail))
 
     def _show_command_result(self, ok: bool, detail: str):
@@ -717,18 +883,21 @@ class VoiceOSUI:
 
     def _start_screen_highlight(self):
         """Show a fullscreen transparent overlay with a small laser-pointer dot
-        that follows the mouse. Center stays transparent so the desktop shows
-        through; only the pointer dot is visible over the screen."""
+        that follows the mouse. Circle an area with the mouse, then speak — the
+        circled region is sent as context with your voice command. Center stays
+        transparent so the desktop shows through everywhere else."""
         if self._highlight_active:
             return
         self._highlight_active = True
         self._trail_points = []
+        self._screen_context = None
 
         ov = tk.Toplevel(self.root)
         ov.overrideredirect(True)
         ov.wm_attributes("-topmost", True)
         # Make the window background fully transparent so the desktop shows
-        # through everywhere. Only the laser-pointer dot is drawn on top.
+        # through everywhere. Only the laser-pointer dot and circled-area box
+        # are drawn on top.
         try:
             ov.wm_attributes("-transparentcolor", "#000001")
         except tk.TclError:
@@ -742,11 +911,17 @@ class VoiceOSUI:
         canvas.place(x=0, y=0, width=sw, height=sh)
 
         # Center stays transparent — no fill, desktop shows through entirely.
-        # The laser-pointer dot is drawn by the redraw loop as the mouse moves.
+        # Only the laser-pointer dot is drawn by the redraw loop; no boxes.
+        # When Esc is pressed again, VoiceOS captures the screen area around
+        # the current mouse position as context for your voice command.
 
-        canvas.bind("<Motion>", self._on_highlight_motion)
         canvas.bind("<Escape>", lambda _event: self._stop_screen_highlight())
         canvas.bind("<Button-1>", lambda _event: self._stop_screen_highlight())
+        # Also bind Motion as a fallback; primary tracking is via
+        # winfo_pointerxy() polling in _redraw_highlight because a fullscreen
+        # transparent window on Windows often does not deliver mouse motion
+        # events (they pass through to the desktop).
+        canvas.bind("<Motion>", self._on_highlight_motion)
 
         self._highlight_overlay = ov
         self._highlight_canvas = canvas
@@ -759,21 +934,51 @@ class VoiceOSUI:
             pass
 
     def _stop_screen_highlight(self):
-        """Hide the screen-highlight overlay and clear the trail."""
+        """Hide the screen-highlight overlay, capturing the circled region
+        (bounding box of all trail points) as screen context so a following
+        voice command can reference it. No expansion boxes are left on screen,
+        and no screenshot is captured or sent to the AI."""
+        self._screen_context = None
+        if self._trail_points:
+            xs = [p[0] for p in self._trail_points]
+            ys = [p[1] for p in self._trail_points]
+            pad = 16
+            sw = self._highlight_overlay.winfo_screenwidth()
+            sh = self._highlight_overlay.winfo_screenheight()
+            x1 = max(0, min(xs) - pad)
+            y1 = max(0, min(ys) - pad)
+            x2 = min(sw, max(xs) + pad)
+            y2 = min(sh, max(ys) + pad)
+            cx = (min(xs) + max(xs)) / 2
+            cy = (min(ys) + max(ys)) / 2
+            self._screen_context = {
+                "box": (x1, y1, x2, y2),
+                "center": (cx, cy),
+            }
+
         self._highlight_active = False
+        self._last_box_key = None
+        # Cancel any pending redraw so no new dots are created.
         if self._highlight_job is not None:
             try:
                 self.root.after_cancel(self._highlight_job)
             except tk.TclError:
                 pass
             self._highlight_job = None
+        # Clear all drawn items from the canvas before destroying it,
+        # so no stray dots can linger on screen.
+        if self._highlight_canvas is not None:
+            try:
+                self._highlight_canvas.delete("all")
+            except tk.TclError:
+                pass
         if self._highlight_overlay is not None:
             try:
                 self._highlight_overlay.destroy()
             except tk.TclError:
                 pass
             self._highlight_overlay = None
-            self._highlight_canvas = None
+        self._highlight_canvas = None
         self._trail_points = []
         try:
             self.root.attributes("-topmost", True)
@@ -790,57 +995,128 @@ class VoiceOSUI:
         self._trail_points = [p for p in self._trail_points if p[2] > cutoff]
 
     def _redraw_highlight(self):
-        """Draw a small laser-pointer dot at the latest mouse position.
-        The dot follows the mouse across the whole screen. Edge strips are
-        gone; the center stays transparent so only the pointer dot is visible."""
-        if not self._highlight_active or self._highlight_canvas is None:
-            return
+        """Draw a small laser-pointer dot at the latest mouse position with a
+        short fading tail behind it. No expansion box is drawn — the user
+        circles an area to capture it as context, but nothing is left on
+        screen. Center stays transparent so only the pointer + tail are visible."""
         canvas = self._highlight_canvas
-        try:
-            canvas.delete("trail")
-        except tk.TclError:
+        if not self._highlight_active or canvas is None:
+            # Safety: clear any lingering items so boxes/dots never persist
+            # on screen after the highlight is stopped.
+            if canvas is not None:
+                try:
+                    canvas.delete("all")
+                except tk.TclError:
+                    pass
+            self._dot_item = None
+            self._tail_item = None
             return
 
         now = time.perf_counter()
         color = self.HIGHLIGHT_COLOR
 
+        # Get the current mouse position. Prefer polling winfo_pointerxy()
+        # because a fullscreen transparent window on Windows often does not
+        # deliver <Motion> events (they pass through to the desktop).
+        mx = my = None
+        try:
+            mx, my = self._highlight_canvas.winfo_pointerxy()
+        except tk.TclError:
+            pass
+
+        # Fall back to the last recorded <Motion> point if polling fails.
+        if (mx is None or my is None) and self._trail_points:
+            mx, my, _t = self._trail_points[-1]
+
+        # --- Change detection: skip redraw when mouse hasn't moved ---
+        if mx is not None and my is not None:
+            if self._last_mouse_pos == (mx, my):
+                # No movement — keep the same interval, reschedule.
+                self._highlight_job = self.root.after(self._redraw_interval, self._redraw_highlight)
+                return
+            self._last_mouse_pos = (mx, my)
+        else:
+            self._last_mouse_pos = None
+
+        # Record the point for the fading tail.
+        self._trail_points.append((mx, my, now))
+        cutoff = now - 1.5
+        self._trail_points = [p for p in self._trail_points if p[2] > cutoff]
+
+        # Adaptive interval: faster when moving, slower when still.
+        # If we have at least 2 points, estimate recent speed.
+        if len(self._trail_points) >= 2:
+            (px, py, pt), (cx, cy, ct) = self._trail_points[-2], self._trail_points[-1]
+            dt = ct - pt
+            if dt > 0:
+                speed = ((cx - px) ** 2 + (cy - py) ** 2) ** 0.5 / dt  # px/ms
+                if speed > 2.0:   # moving fast -> 60fps
+                    self._redraw_interval = self._min_interval
+                elif speed > 0.5: # moderate -> 30fps
+                    self._redraw_interval = 33
+                else:             # still -> 15fps
+                    self._redraw_interval = self._max_interval
+
+        # --- Draw dot + tail, updating canvas items in-place (coords) ---
         # Small laser-pointer dot at the most recent mouse position.
         # Bright turquoise, compact (~10px), with a tiny fading tail.
-        if self._trail_points:
-            x, y, t = self._trail_points[-1]
-            dot_size = 10
-            canvas.create_oval(
+        x, y = mx, my
+        dot_size = 10
+        if self._dot_item is None:
+            self._dot_item = canvas.create_oval(
                 x - dot_size, y - dot_size, x + dot_size, y + dot_size,
-                fill=color, outline="", tags="trail",
+                fill=color, outline="", tags="dot",
             )
-            # Tiny connecting line to the previous point for a subtle tail.
-            if len(self._trail_points) >= 2:
-                px, py, _pt = self._trail_points[-2]
-                canvas.create_line(
-                    px, py, x, y, fill=color, width=2, capstyle=tk.ROUND,
-                    joinstyle=tk.ROUND, tags="trail",
-                )
+        else:
+            canvas.coords(self._dot_item,
+                          x - dot_size, y - dot_size, x + dot_size, y + dot_size)
 
-        self._highlight_job = self.root.after(33, self._redraw_highlight)
+        # Connecting line to the previous point for a subtle tail.
+        if len(self._trail_points) >= 2:
+            px, py, _pt = self._trail_points[-2]
+            if self._tail_item is None:
+                self._tail_item = canvas.create_line(
+                    px, py, x, y, fill=color, width=2, capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND, tags="dot",
+                )
+            else:
+                canvas.coords(self._tail_item, px, py, x, y)
+        elif self._tail_item is not None:
+            try:
+                canvas.delete(self._tail_item)
+            except tk.TclError:
+                pass
+            self._tail_item = None
+
+        # No expansion box is drawn — the user wants a clean laser-pointer dot
+        # only. Trail points are still recorded so VoiceOS can capture the
+        # circled region on stop without leaving any boxes on screen.
+
+        self._highlight_job = self.root.after(self._redraw_interval, self._redraw_highlight)
 
     # ------------------------------------------------------------------
     # System-wide global hotkey handling (RegisterHotKey).
     # ------------------------------------------------------------------
     def on_hotkey(self, hotkey_id: int):
         """Called on the Tk thread when a registered global hotkey fires."""
+        print(f"[VoiceOS] on_hotkey id={hotkey_id} ui_state={self.ui_state}", flush=True)
         if hotkey_id == HK_CAD:
             if not self._cad_active:
                 self._cad_active = True
+                print("[VoiceOS] Ctrl+Alt+D -> voice-to-text", flush=True)
                 self.root.after(0, self._voice_to_text)
         elif hotkey_id == HK_CSD:
             if not self._csd_active:
                 self._csd_active = True
+                print("[VoiceOS] Ctrl+Shift+D -> voice-to-action", flush=True)
                 self.root.after(0, self._voice_to_action)
         elif hotkey_id == HK_ESC:
             self._esc_toggle = not self._esc_toggle
             if self._esc_toggle:
+                print("[VoiceOS] Esc -> start screen highlight", flush=True)
                 self.root.after(0, self._start_screen_highlight)
             else:
+                print("[VoiceOS] Esc -> stop screen highlight", flush=True)
                 self.root.after(0, self._stop_screen_highlight)
 
     def _run_hotkey_thread(self):

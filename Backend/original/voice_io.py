@@ -3,6 +3,11 @@
 Microphone capture uses ``sounddevice`` to record 16-bit mono PCM, and
 ``to_audio_data`` wraps it in SpeechRecognition's native
 ``AudioData`` object, preserving the existing transcription path.
+
+Transcription: Google Speech Recognition is tried first; on failure it
+falls back to the Gemini API (requires GEMINI_API_KEY or GOOGLE_API_KEY
+env var). Captured audio is always saved locally under ``audio_captures/``
+so the user has a local copy of what was recorded.
 """
 
 from __future__ import annotations
@@ -10,7 +15,15 @@ from __future__ import annotations
 import queue
 import subprocess
 import time
+import wave
+import os
 from typing import Callable, Dict, List, Optional
+
+try:
+    from whisper_filter import is_asr_hallucination, filter_transcript
+except Exception:  # whisper_filter module must sit next to voice_io.py
+    is_asr_hallucination = None  # type: ignore[assignment]
+    filter_transcript = None  # type: ignore[assignment]
 
 
 SAMPLE_RATE = 16_000
@@ -116,20 +129,35 @@ def record_audio_data(
     import sounddevice as sd
 
     frame_count = max(1, int(duration * sample_rate))
+    chunks = queue.Queue()
 
     def callback(indata, frames, timing, status):
         if status:
             print(f"microphone status: {status}")
+        chunks.put(indata.copy())
         level = float(np.sqrt(np.mean(np.square(indata.astype(np.float32)))))
         if on_level:
             on_level(min(1.0, level / 2_000.0))
 
-    recording = sd.rec(frame_count, samplerate=sample_rate, channels=CHANNELS,
-                       dtype="int16", device=device, callback=callback)
-    sd.wait()
-    if on_level:
-        on_level(0.0)
-    return to_audio_data(recording.tobytes(), sample_rate, gain=0.0)
+    # Use explicit sd.InputStream (sd.rec owns its own callback; passing
+    # callback= to sd.rec is invalid). Collect exactly N frames from the queue.
+    recording = np.empty((frame_count, CHANNELS), dtype=np.int16)
+    captured = 0
+    try:
+        with sd.InputStream(samplerate=sample_rate, channels=CHANNELS,
+                            dtype="int16", device=device, callback=callback):
+            while captured < frame_count:
+                try:
+                    chunk = chunks.get(timeout=3.0)
+                except queue.Empty as exc:
+                    raise TimeoutError("microphone did not deliver audio") from exc
+                count = min(len(chunk), frame_count - captured)
+                recording[captured:captured + count] = chunk[:count]
+                captured += count
+    finally:
+        if on_level:
+            on_level(0.0)
+    return to_audio_data(recording.tobytes(), sample_rate)
 
 
 def _record_utterance(
@@ -216,24 +244,135 @@ def _record_utterance(
     return to_audio_data(b"".join(collected), sample_rate, gain=0.0)
 
 
-def transcribe_audio(audio: "object", recognizer: Optional["object"] = None) -> str:
-    """Run an AudioData object through the existing SpeechRecognition pipeline."""
-    import speech_recognition as sr
-    recognizer = recognizer or sr.Recognizer()
+def _save_audio_locally(pcm: bytes, sample_rate: int, prefix: str = "utterance") -> Optional[str]:
+    """Save captured PCM audio as a WAV file under ``audio_captures/``.
+
+    Returns the file path, or None if saving fails. This gives the user a
+    local copy of everything the microphone picked up.
+    """
     try:
-        return recognizer.recognize_google(audio)
-    except sr.UnknownValueError:
+        os.makedirs("audio_captures", exist_ok=True)
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        path = f"audio_captures/{prefix}_{timestamp}.wav"
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(CHANNELS)
+            wf.setsampwidth(SAMPLE_WIDTH)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm)
+        print(f"[VoiceOS] Audio saved locally: {path}", flush=True)
+        return path
+    except Exception as exc:
+        print(f"[VoiceOS] Failed to save audio locally: {exc}", flush=True)
+        return None
+
+
+def transcribe_audio_gemini(audio: "object") -> str:
+    """Transcribe AudioData using the Gemini API as a fallback.
+
+    Requires GEMINI_API_KEY or GOOGLE_API_KEY environment variable.
+    Saves the audio to a temporary WAV and sends it to Gemini for
+    transcription.
+    """
+    import google.generativeai as genai
+
+    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not api_key:
         raise ValueError(
-            "Google Speech could not understand the audio. "
-            "Try speaking more clearly or check your microphone level."
+            "No Gemini API key found. Set GEMINI_API_KEY or GOOGLE_API_KEY "
+            "environment variable to use Gemini transcription fallback."
         )
+
+    genai.configure(api_key=api_key)
+
+    # Save audio to a temporary WAV file for Gemini to process.
+    import tempfile
+    pcm = audio.frame_data
+    sample_rate = audio.sample_rate
+    sample_width = audio.sample_width
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp_path = tmp.name
+        with wave.open(tmp_path, "wb") as wf:
+            wf.setnchannels(CHANNELS)
+            wf.setsampwidth(sample_width)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm)
+
+        # Upload to Gemini and request transcription.
+        uploaded = genai.upload_file(tmp_path)
+        model = genai.GenerativeModel("gemini-1.5-flash")
+        response = model.generate_content([
+            "Transcribe this audio file exactly as spoken. Return only the "
+            "transcribed text, no additional commentary.",
+            uploaded,
+        ])
+        return response.text.strip()
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def transcribe_audio(audio: "object", recognizer: Optional["object"] = None) -> str:
+    """Run an AudioData object through the transcription pipeline.
+
+    Tries Google Speech Recognition first. If that fails (UnknownValueError
+    or RequestError), falls back to the Gemini API. Results are passed
+    through the ASR hallucination filter so background noise isn't
+    transcribed as phantom speech. The raw audio is always saved locally
+    under ``audio_captures/`` before transcription.
+    """
+    import speech_recognition as sr
+
+    # Save a local copy of the captured audio.
+    try:
+        _save_audio_locally(audio.frame_data, audio.sample_rate)
+    except Exception:
+        pass
+
+    recognizer = recognizer or sr.Recognizer()
+    raw_text = None
+    # 1) Try Google Speech Recognition first.
+    try:
+        raw_text = recognizer.recognize_google(audio)
+    except sr.UnknownValueError:
+        print("[VoiceOS] Google Speech Recognition could not understand audio, "
+              "trying Gemini fallback…", flush=True)
     except sr.RequestError as exc:
-        raise ValueError(f"Google Speech request failed: {exc}")
+        print(f"[VoiceOS] Google Speech request failed: {exc}, "
+              "trying Gemini fallback…", flush=True)
+
+    if raw_text is None:
+        # 2) Fall back to Gemini API.
+        try:
+            raw_text = transcribe_audio_gemini(audio)
+        except Exception:
+            raise ValueError(
+                "Transcription failed. Google Speech could not understand the "
+                "audio, and Gemini fallback also failed. Try speaking more "
+                "clearly or set GEMINI_API_KEY/GOOGLE_API_KEY."
+            )
+
+    # Filter known ASR hallucinations (e.g. Whisper/Google emitting
+    # "thank you", "bye", "the end" on silence/background noise).
+    if filter_transcript is not None:
+        filtered = filter_transcript(raw_text)
+        if filtered != raw_text:
+            if filtered:
+                print(f"[VoiceOS] Filtered ASR hallucination: {raw_text!r} -> {filtered!r}", flush=True)
+            else:
+                print(f"[VoiceOS] Filtered ASR hallucination: {raw_text!r} (silence)", flush=True)
+        return filtered
+    return raw_text
 
 
 def listen(
-    timeout: float = 5.0,
-    phrase_time_limit: float = 8.0,
+    timeout: float = 3.0,
+    phrase_time_limit: float = 5.0,
     *,
     device: Optional[object] = None,
     on_level: Optional[Callable[[float], None]] = None,
@@ -258,6 +397,21 @@ def listen(
         print(f"No speech captured ({exc})")
         return None
 
+    # Energy pre-check: skip STT entirely if captured audio is essentially
+    # silence/background noise. This avoids sending non-speech to Google
+    # / Gemini which can produce phantom transcripts (hallucinations).
+    try:
+        import numpy as np
+        pcm = np.frombuffer(audio.frame_data, dtype="<i2").astype(np.float32)
+        rms = float(np.sqrt(np.mean(np.square(pcm)))) if pcm.size else 0.0
+        if rms < 150.0:  # well below typical speech RMS (~2000+)
+            print(f"[VoiceOS] captured audio below speech energy (rms={rms:.0f}), skipping STT", flush=True)
+            if on_level:
+                on_level(0.0)
+            return None
+    except Exception:
+        pass  # if we can't measure, proceed to STT as before
+
     try:
         text = transcribe_audio(audio)
         print(f"Heard: {text}")
@@ -272,22 +426,24 @@ def say(text: str, rate: int = 1) -> bool:
     if not text:
         return False
     try:
+        # Validate rate is an integer in SAPI's valid range (-10 to 10)
+        # to avoid injection or out-of-range behavior via the command string.
         rate = int(rate)
-    except (ValueError, TypeError):
-        rate = 1
-    ps_cmd = (
-        "Add-Type -AssemblyName System.Speech; "
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f"$s.Rate = {rate}; $s.Speak([Console]::In.ReadToEnd())"
-    )
-    try:
+        if rate < -10 or rate > 10:
+            rate = max(-10, min(10, rate))
+        ps_script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.Rate = {rate}; "
+            "$s.Speak([Console]::In.ReadToEnd())"
+        )
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_cmd],
-            input=str(text), capture_output=True, text=True, check=False,
-            timeout=max(15, len(str(text)) // 8),
+            ["powershell", "-NoProfile", "-Command", ps_script],
+            input=text, check=False, timeout=max(15, len(text) // 8),
+            capture_output=True, text=True,
         )
         return proc.returncode == 0
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
         print(f"Text-to-speech failed ({exc})")
         return False
 

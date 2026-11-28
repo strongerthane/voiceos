@@ -35,7 +35,8 @@ class AppPlugin(ABC):
     def close(self) -> bool:
         """Close application."""
         pass
-    
+
+
 class WordPlugin(AppPlugin):
     """Microsoft Word automation."""
     
